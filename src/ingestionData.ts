@@ -784,13 +784,23 @@ const failedRefs = [
   "AEOSKG260342",
 ];
 
-// Interleave: place a failed one roughly every 5th position
+// Full set available: 80 passed + 20 failed.
+const TOTAL_SHIPBILLS = passedRefs.length + failedRefs.length; // 100
+
+// How many shipbills to actually surface in the UI.
+// Every 5th slot is a rejection, so a multiple of 5 keeps the 80% passed /
+// 20% rejected ratio (15 -> 12 passed + 3 rejected).
+// To show the full set again, set this to TOTAL_SHIPBILLS.
+const VISIBLE_SHIPBILL_COUNT = 15;
+
+// Interleave: place a failed one every 5th position
 function buildAllRefs(): { ref: string; failed: boolean }[] {
   const result: { ref: string; failed: boolean }[] = [];
   let pi = 0,
     fi = 0;
-  for (let i = 0; i < 100; i++) {
-    if ((i + 1) % 5 === 0 && fi < 20) {
+  const count = Math.min(VISIBLE_SHIPBILL_COUNT, TOTAL_SHIPBILLS);
+  for (let i = 0; i < count; i++) {
+    if ((i + 1) % 5 === 0 && fi < failedRefs.length) {
       result.push({ ref: failedRefs[fi++], failed: true });
     } else {
       result.push({ ref: passedRefs[pi++], failed: false });
