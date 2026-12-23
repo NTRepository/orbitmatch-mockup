@@ -3,6 +3,13 @@
 # ---- Build stage: compile the React app ----
 FROM node:20-slim AS build
 WORKDIR /app
+# Keep the Cloud Build worker from OOMing / failing on lint warnings:
+#  - no source maps (pdfjs-dist is large; sourcemaps are a big memory hog)
+#  - CI=false so CRA never treats warnings as errors
+#  - give Node a larger heap for the webpack/terser pass
+ENV CI=false \
+    GENERATE_SOURCEMAP=false \
+    NODE_OPTIONS=--max-old-space-size=4096
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
