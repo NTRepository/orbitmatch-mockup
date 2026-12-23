@@ -11,7 +11,10 @@ ENV CI=false \
     GENERATE_SOURCEMAP=false \
     NODE_OPTIONS=--max-old-space-size=4096
 COPY package.json package-lock.json ./
-RUN npm ci
+# Use `npm install`, not `npm ci`: the lock can disagree across npm versions
+# (local npm vs the image's npm), and `npm ci` hard-fails on any drift. `npm
+# install` reconciles and proceeds — reliable for this deploy.
+RUN npm install --no-audit --no-fund
 COPY . .
 RUN npm run build
 
