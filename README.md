@@ -1,46 +1,86 @@
-# Getting Started with Create React App
+# OrbitMATCH — Interactive Document Validation
 
-This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
+A demo that validates a batch of trade documents against a selected customer's
+policy. The user uploads documents (or loads a sample set), picks a customer,
+and the app reads the documents with **Google Gemini** and returns an
+Approved / Rejected decision with per-rule findings and extracted fields.
 
-## Available Scripts
+## Flow
 
-In the project directory, you can run:
+1. **Upload documents** — drag-and-drop or browse (PDF / images). Multiple files.
+2. **Select customer** — each customer has its own required-document list and
+   policy rules (`src/data/customers.ts`).
+3. **Run validation** — the documents + the customer's policy are sent to Gemini,
+   which reads each document and evaluates every rule.
+4. **Results** — overall verdict, per-rule pass/fail with evidence, the fields
+   the model extracted, and an inline document viewer.
 
-### `npm start`
+## How Gemini is called
 
-Runs the app in the development mode.\
-Open [http://localhost:3000](http://localhost:3000) to view it in the browser.
+The browser **never** holds the API key. It always calls a same-origin `/gemini`
+path, and a server injects the key before forwarding to Google. The client code
+(`src/services/gemini.ts`) is identical in dev and prod — only the server that
+handles `/gemini` differs:
 
-The page will reload if you make edits.\
-You will also see any lint errors in the console.
+- **Local dev** → `src/setupProxy.js` (runs inside the CRA dev server).
+- **Production** → `server.js` (the Express server in the container).
 
-### `npm test`
+Optional: `REACT_APP_GEMINI_MODEL` (default `gemini-2.5-flash`).
 
-Launches the test runner in the interactive watch mode.\
-See the section about [running tests](https://facebook.github.io/create-react-app/docs/running-tests) for more information.
+### Local development
 
-### `npm run build`
+```bash
+cp .env.example .env.local      # set GEMINI_API_KEY=... (no REACT_APP_ prefix)
+npm start
+```
 
-Builds the app for production to the `build` folder.\
-It correctly bundles React in production mode and optimizes the build for the best performance.
+The dev proxy reads the key server-side, so it stays out of the browser bundle.
+`setupProxy.js` is only loaded at startup, so restart `npm start` after adding it.
 
-The build is minified and the filenames include the hashes.\
-Your app is ready to be deployed!
+## Deploying to Cloud Run
 
-See the section about [deployment](https://facebook.github.io/create-react-app/docs/deployment) for more information.
+The `Dockerfile` builds the app and runs `server.js`, which serves the static
+build **and** proxies `/gemini` to Google with the key from the `GEMINI_API_KEY`
+env var. The key is supplied at runtime, never baked into the image.
 
-### `npm run eject`
+From the project root (with the gcloud CLI installed and a project selected):
 
-**Note: this is a one-way operation. Once you `eject`, you can’t go back!**
+```bash
+gcloud run deploy doc-validator \
+  --source . \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --set-env-vars GEMINI_API_KEY=YOUR_KEY
+```
 
-If you aren’t satisfied with the build tool and configuration choices, you can `eject` at any time. This command will remove the single build dependency from your project.
+`gcloud run deploy --source .` uses the `Dockerfile`. Cloud Run sets `$PORT`
+(8080), which `server.js` honours. For a real key, prefer a secret:
 
-Instead, it will copy all the configuration files and the transitive dependencies (webpack, Babel, ESLint, etc) right into your project so you have full control over them. All of the commands except `eject` will still work, but they will point to the copied scripts so you can tweak them. At this point you’re on your own.
+```bash
+# Store the key once
+echo -n "YOUR_KEY" | gcloud secrets create gemini-api-key --data-file=-
+# Reference it at deploy time instead of --set-env-vars
+gcloud run deploy doc-validator --source . --region us-central1 \
+  --allow-unauthenticated \
+  --set-secrets GEMINI_API_KEY=gemini-api-key:latest
+```
 
-You don’t have to ever use `eject`. The curated feature set is suitable for small and middle deployments, and you shouldn’t feel obligated to use this feature. However we understand that this tool wouldn’t be useful if you couldn’t customize it when you are ready for it.
+To build/run the container locally:
 
-## Learn More
+```bash
+docker build -t doc-validator .
+docker run -p 8080:8080 -e GEMINI_API_KEY=YOUR_KEY doc-validator
+# open http://localhost:8080
+```
 
-You can learn more in the [Create React App documentation](https://facebook.github.io/create-react-app/docs/getting-started).
+## Sample documents
 
-To learn React, check out the [React documentation](https://reactjs.org/).
+Pre-built, fully fictional document sets live in `public/sample-docs/`. Each set
+is designed to pass or fail its customer's policy and can be loaded from the UI
+with one click (see `src/data/sampleSets.ts`). They contain no real customer data.
+
+## Available scripts
+
+- `npm start` — run the dev server at http://localhost:3000
+- `npm run build` — production build
+- `npm run deploy` — build and publish to the `gh-pages` branch

@@ -1,315 +1,248 @@
-import React, { useState, useCallback, useRef } from 'react';
-import { ValidationResult, UploadedDocument, IngestionSource } from './types';
-import { allShipbills, getHardcodedResults } from './ingestionData';
-import DocumentPreview from './components/DocumentPreview';
+import React, { useCallback, useState } from 'react';
+import { UploadedFile, ValidationReport } from './types';
+import { customers, getCustomer } from './data/customers';
+import { sampleSetsForCustomer } from './data/sampleSets';
+import { validateDocuments } from './services/gemini';
+import { classifyFile, Classification } from './services/docClassifier';
+import CustomerStep from './components/CustomerStep';
+import UploadStep from './components/UploadStep';
+import ValidationResults from './components/ValidationResults';
+import StepHeader from './components/StepHeader';
 import Toast, { ToastMessage } from './components/Toast';
 
-type TabKey = 'incoming' | 'passed' | 'errors';
+type Step = 'customer' | 'upload' | 'validating' | 'results';
+type ClassMap = Record<string, Classification | { status: 'pending' }>;
 
-interface ProcessedShipbill {
-  id: string;
-  referenceNumber: string;
-  source: IngestionSource;
-  sourceDetail: string;
-  receivedAt: string;
-  docCount: number;
-  result: ValidationResult | null; // null = still processing
+let idCounter = 0;
+const nextId = () => `f_${Date.now()}_${idCounter++}`;
+
+function toUploaded(file: File): UploadedFile {
+  return {
+    id: nextId(),
+    file,
+    name: file.name,
+    mimeType: file.type || 'application/pdf',
+    sizeBytes: file.size,
+    objectUrl: URL.createObjectURL(file),
+  };
 }
 
 function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('incoming');
-  const [incoming, setIncoming] = useState<ProcessedShipbill[]>([]);
-  const [passed, setPassed] = useState<ProcessedShipbill[]>([]);
-  const [errors, setErrors] = useState<ProcessedShipbill[]>([]);
-  const [selectedResult, setSelectedResult] = useState<ValidationResult | null>(null);
+  const [step, setStep] = useState<Step>('customer');
+  const [customerId, setCustomerId] = useState<string | null>(null);
+  const [files, setFiles] = useState<UploadedFile[]>([]);
+  const [classifications, setClassifications] = useState<ClassMap>({});
+  const [report, setReport] = useState<ValidationReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [loadingSample, setLoadingSample] = useState(false);
 
-  const hardcodedResults = useRef(getHardcodedResults());
+  const customer = customerId ? getCustomer(customerId) ?? null : null;
 
-  // Build flat document list for preview (all shipbills)
-  const documents: UploadedDocument[] = allShipbills.flatMap((sb) =>
-    sb.documents.map((doc) => ({ ...doc, shipbillRef: sb.referenceNumber }))
-  );
-
-  const handleDismissToast = useCallback((id: string) => {
+  const pushToast = useCallback((text: string) => {
+    setToasts((prev) => [...prev, { id: `t_${Date.now()}_${Math.random()}`, text }]);
+  }, []);
+  const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const handleOverride = useCallback((r: ValidationResult) => {
-    setErrors((prev) => prev.filter((p) => p.id !== r.documentId));
-    setPassed((prev) => [...prev, {
-      id: r.documentId,
-      referenceNumber: r.documentName,
-      source: 'email',
-      sourceDetail: '',
-      receivedAt: new Date().toISOString(),
-      docCount: 0,
-      result: { ...r, status: 'pass', issues: [] },
-    }]);
-    setSelectedResult(null);
-    const id = `toast_${Date.now()}`;
-    setToasts((prev) => [...prev, { id, text: `${r.documentName} overridden and moved to passed` }]);
+  // Read + classify a file against the current customer's required documents.
+  const classify = useCallback((uploaded: UploadedFile, labels: string[]) => {
+    setClassifications((prev) => ({ ...prev, [uploaded.id]: { status: 'pending' } }));
+    classifyFile(uploaded.file, labels).then((result) => {
+      setClassifications((prev) => ({ ...prev, [uploaded.id]: result }));
+    });
   }, []);
 
-  // Resolve one shipbill: move it out of Processing into Passed / Exceptions.
-  const resolveShipbill = useCallback((item: ProcessedShipbill) => {
-    const hardcoded = hardcodedResults.current.find((r) => r.shipbillRef === item.referenceNumber);
-
-    setIncoming((prev) => prev.filter((p) => p.id !== item.id));
-
-    if (hardcoded) {
-      const processed = { ...item, result: hardcoded };
-      if (hardcoded.status === 'pass') {
-        setPassed((prev) => [...prev, processed]);
-      } else {
-        setErrors((prev) => [...prev, processed]);
+  const addFiles = useCallback(
+    (incoming: File[]) => {
+      const accepted = incoming.filter(
+        (f) => f.type === 'application/pdf' || f.type.startsWith('image/') || f.name.toLowerCase().endsWith('.pdf')
+      );
+      if (accepted.length < incoming.length) {
+        pushToast('Some files were skipped — only PDF and image files are supported.');
       }
-    } else {
-      // Mock shipbills always pass
-      const passResult: ValidationResult = {
-        documentId: item.id,
-        documentName: item.referenceNumber,
-        documentType: 'invoice',
-        shipbillRef: item.referenceNumber,
-        status: 'pass',
-        issues: [],
-      };
-      setPassed((prev) => [...prev, { ...item, result: passResult }]);
-    }
+      const uploaded = accepted.map(toUploaded);
+      setFiles((prev) => [...prev, ...uploaded]);
+      const labels = customer?.requiredDocuments ?? [];
+      uploaded.forEach((u) => classify(u, labels));
+    },
+    [pushToast, customer, classify]
+  );
+
+  const removeFile = useCallback((id: string) => {
+    setFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target) URL.revokeObjectURL(target.objectUrl);
+      return prev.filter((f) => f.id !== id);
+    });
+    setClassifications((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   }, []);
 
-  // Batch release: nothing is processed until the user clicks "Release".
-  const [released, setReleased] = useState(false);
+  const clearFiles = useCallback(() => {
+    setFiles((prev) => {
+      prev.forEach((f) => URL.revokeObjectURL(f.objectUrl));
+      return [];
+    });
+    setClassifications({});
+  }, []);
 
-  const handleRelease = useCallback(() => {
-    setReleased(true);
-    setActiveTab('incoming');
+  const loadSample = useCallback(
+    async (setId: string) => {
+      const set = sampleSetsForCustomer(customerId || '').find((s) => s.id === setId);
+      if (!set) return;
+      setLoadingSample(true);
+      try {
+        const loaded: UploadedFile[] = [];
+        for (const f of set.files) {
+          const res = await fetch(f.url);
+          if (!res.ok) throw new Error(`Could not load ${f.name}`);
+          const blob = await res.blob();
+          loaded.push(toUploaded(new File([blob], f.name, { type: blob.type || 'application/pdf' })));
+        }
+        clearFiles();
+        setFiles(loaded);
+        const labels = customer?.requiredDocuments ?? [];
+        loaded.forEach((u) => classify(u, labels));
+        pushToast(`Loaded sample: ${set.label}`);
+      } catch (e) {
+        pushToast(e instanceof Error ? e.message : 'Failed to load sample set');
+      } finally {
+        setLoadingSample(false);
+      }
+    },
+    [customerId, clearFiles, pushToast, customer, classify]
+  );
 
-    const items: ProcessedShipbill[] = allShipbills.map((sb) => ({
-      id: sb.id,
-      referenceNumber: sb.referenceNumber,
-      source: sb.source,
-      sourceDetail: sb.sourceDetail,
-      receivedAt: sb.receivedAt,
-      docCount: sb.documents.length,
-      result: null,
-    }));
+  const selectCustomer = useCallback(
+    (id: string) => {
+      setCustomerId(id);
+      // Re-classify any already-uploaded files against the new customer's requirements.
+      const labels = getCustomer(id)?.requiredDocuments ?? [];
+      setFiles((prev) => {
+        prev.forEach((u) => classify(u, labels));
+        return prev;
+      });
+    },
+    [classify]
+  );
 
-    // All shipbills appear in Processing at once, then resolve one at a
-    // time with a random 1-5s pause between each, so it reads as live.
-    setIncoming(items);
-    let i = 0;
-    const step = () => {
-      if (i >= items.length) return;
-      resolveShipbill(items[i]);
-      i += 1;
-      window.setTimeout(step, 1000 + Math.random() * 4000);
-    };
-    window.setTimeout(step, 1000 + Math.random() * 4000);
-  }, [resolveShipbill]);
+  const runValidation = useCallback(async () => {
+    if (!customer || files.length === 0) return;
+    setStep('validating');
+    setError(null);
+    try {
+      const result = await validateDocuments(customer, files);
+      setReport(result);
+      setStep('results');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Validation failed');
+      setStep('upload');
+    }
+  }, [customer, files]);
 
-  const tabs: { key: TabKey; label: string; count: number; dotColor: string }[] = [
-    { key: 'incoming', label: 'Processing', count: incoming.length, dotColor: 'bg-blue-500' },
-    { key: 'passed', label: 'Passed', count: passed.length, dotColor: 'bg-emerald-500' },
-    { key: 'errors', label: 'Exceptions', count: errors.length, dotColor: 'bg-red-500' },
-  ];
+  const startOver = useCallback(() => {
+    clearFiles();
+    setReport(null);
+    setError(null);
+    setStep('customer');
+  }, [clearFiles]);
+
+  const currentStepNumber = step === 'customer' ? 1 : step === 'results' ? 3 : 2;
 
   return (
     <div className="h-screen flex flex-col bg-gray-50/50 overflow-hidden">
       <header className="border-b border-gray-200 bg-white sticky top-0 z-10">
-        <div className="mx-auto px-8 py-3 flex items-center justify-between" style={{ maxWidth: '1600px' }}>
+        <div className="mx-auto px-8 py-3 flex items-center justify-between" style={{ maxWidth: '1400px' }}>
+          <img src={`${process.env.PUBLIC_URL}/OrbitMATCH logo.svg`} alt="OrbitMATCH" className="h-9" />
+          <StepHeader current={currentStepNumber} />
           <div className="flex items-center gap-3">
-            <img src={`${process.env.PUBLIC_URL}/OrbitMATCH logo.svg`} alt="OrbitMATCH" className="h-10" />
-          </div>
-          <div className="flex items-center gap-3">
-            <span className="text-sm text-gray-600 font-medium">S. Khanna</span>
-            <div className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-700 flex items-center justify-center text-xs font-bold">
+            <span className="text-sm text-gray-600 font-medium hidden sm:inline">S. Khanna</span>
+            <div className="w-8 h-8 rounded-full bg-brand-100 text-brand-700 flex items-center justify-center text-xs font-bold">
               SK
             </div>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 min-h-0 flex flex-col mx-auto px-8 py-6 w-full" style={{ maxWidth: '1600px' }}>
-        {/* Title + status */}
-        <div className="flex items-center justify-between mb-6">
-          <div>
-            <h2 className="text-2xl font-semibold tracking-tight">Document Intake</h2>
-            <p className="text-gray-500 mt-0.5 text-sm">Real-time shipbill ingestion and validation</p>
-          </div>
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2">
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-              </span>
-              <span className="text-xs text-gray-500">Live</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Batch release gate */}
-        {!released && (
-          <div className="mb-6 flex items-center gap-4 border border-gray-200 rounded-xl bg-white px-6 py-4 shadow-sm">
-            <button
-              onClick={handleRelease}
-              className="px-6 py-2.5 rounded-lg bg-brand-500 hover:bg-brand-800 text-white text-sm font-semibold transition-colors shadow-sm whitespace-nowrap"
-            >
-              Release for processing
-            </button>
-            <p className="text-sm text-gray-500">
-              Incoming batch of {allShipbills.length} Shipbills. Please release for processing.
-            </p>
-          </div>
+      <main className="flex-1 min-h-0 flex flex-col mx-auto px-8 py-6 w-full" style={{ maxWidth: '1400px' }}>
+        {error && (
+          <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">{error}</div>
         )}
 
-        {/* Tabs */}
-        <div className="flex border-b border-gray-200 mb-6">
-          {tabs.map((tab) => (
-            <button
-              key={tab.key}
-              onClick={() => setActiveTab(tab.key)}
-              className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium transition-colors relative ${
-                activeTab === tab.key ? 'text-gray-900' : 'text-gray-400 hover:text-gray-600'
-              }`}
-            >
-              <span className={`w-2 h-2 rounded-full ${tab.dotColor}`} />
-              {tab.label}
-              <span className={`ml-1 px-1.5 py-0.5 rounded-full text-[10px] ${
-                activeTab === tab.key ? 'bg-brand-500 text-white' : 'bg-gray-100 text-gray-500'
-              }`}>
-                {tab.count}
-              </span>
-              {activeTab === tab.key && (
-                <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-brand-500" />
-              )}
-            </button>
-          ))}
-        </div>
+        {step === 'customer' && (
+          <CustomerStep
+            customers={customers}
+            selectedId={customerId}
+            onSelect={selectCustomer}
+            onContinue={() => setStep('upload')}
+          />
+        )}
 
-        {/* Tab content */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 flex-1 min-h-0">
-          <div className="overflow-y-auto min-h-0 border border-gray-200 rounded-xl bg-white p-3">
-            {activeTab === 'incoming' && (
-              <div className="space-y-2">
-                {incoming.length === 0 && (
-                  <div className="py-12 text-center">
-                    <div className="flex items-center justify-center gap-2 text-sm text-gray-400">
-                      <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" />
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                      </svg>
-                      Waiting for incoming shipbills...
-                    </div>
-                  </div>
-                )}
-                {incoming.map((item) => (
-                  <ShipbillRow key={item.id} item={item} processing />
-                ))}
-              </div>
-            )}
-
-            {activeTab === 'passed' && (
-              <div className="space-y-2">
-                {passed.length === 0 && (
-                  <p className="py-12 text-center text-sm text-gray-400">No shipbills processed yet</p>
-                )}
-                {passed.map((item) => (
-                  <ShipbillRow
-                    key={item.id}
-                    item={item}
-                    onClick={() => item.result && setSelectedResult(item.result)}
-                    selected={selectedResult?.documentId === item.id}
-                  />
-                ))}
-              </div>
-            )}
-
-            {activeTab === 'errors' && (
-              <div className="space-y-2">
-                {errors.length === 0 && (
-                  <p className="py-12 text-center text-sm text-gray-400">No exceptions found</p>
-                )}
-                {errors.map((item) => (
-                  <ShipbillRow
-                    key={item.id}
-                    item={item}
-                    onClick={() => item.result && setSelectedResult(item.result)}
-                    selected={selectedResult?.documentId === item.id}
-                    hasError
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Right panel: detail view */}
-          <div className="min-h-0 overflow-y-auto">
-            <DocumentPreview
-              result={selectedResult}
-              documents={documents}
-              onPassToShipbill={handleOverride}
-            />
-          </div>
-        </div>
-      </main>
-      <Toast toasts={toasts} onDismiss={handleDismissToast} />
-    </div>
-  );
-}
-
-function ShipbillRow({ item, processing, onClick, selected, hasError }: {
-  item: ProcessedShipbill;
-  processing?: boolean;
-  onClick?: () => void;
-  selected?: boolean;
-  hasError?: boolean;
-}) {
-  return (
-    <div
-      onClick={onClick}
-      className={`p-3.5 bg-white border rounded-lg animate-fade-in transition-all ${
-        selected ? 'border-gray-900 shadow-sm' : 'border-gray-300 hover:border-gray-400'
-      } ${onClick ? 'cursor-pointer' : ''}`}
-    >
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <span className="text-sm font-semibold text-gray-900 font-mono">{item.referenceNumber}</span>
-        </div>
-        <div className="flex items-center gap-2">
-          {processing && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-100 border border-blue-200 text-[10px] text-blue-700 font-medium">
-              <svg className="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
-                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" />
-                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-              </svg>
-              Processing
-            </span>
-          )}
-          {!processing && !hasError && (
-            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-[10px] text-emerald-800 font-medium">
-              Passed
-            </span>
-          )}
-          {hasError && (
-            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-red-100 border border-red-200 text-[10px] text-red-700 font-medium">
-              Rejected
-            </span>
-          )}
-          <span className="text-xs text-gray-500 font-mono">
-            {new Date(item.receivedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-          </span>
-        </div>
-      </div>
-      <div className="flex items-center gap-2 mt-1.5 text-[11px] text-gray-500">
-        <span>{item.docCount} doc{item.docCount > 1 ? 's' : ''}</span>
-        {hasError && item.result && (
+        {(step === 'upload' || step === 'validating') && customer && (
           <>
-            <span className="text-gray-300">·</span>
-            <span className="text-red-600 font-medium">{item.result.issues.length} issue{item.result.issues.length > 1 ? 's' : ''}</span>
+            {step === 'validating' && (
+              <div className="mb-4 flex items-center gap-2 rounded-lg border border-brand-200 bg-brand-50 px-4 py-3 text-sm text-brand-800">
+                <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" />
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                </svg>
+                Reading documents with Gemini and checking them against {customer.name}'s policy…
+              </div>
+            )}
+            <div className={step === 'validating' ? 'opacity-50 pointer-events-none flex-1 min-h-0 flex flex-col' : 'flex-1 min-h-0 flex flex-col'}>
+              <UploadStep
+                customer={customer}
+                files={files}
+                classifications={classifications}
+                onAdd={addFiles}
+                onRemove={removeFile}
+                onClear={clearFiles}
+                samples={sampleSetsForCustomer(customer.id)}
+                onLoadSample={loadSample}
+                loadingSample={loadingSample}
+                onBack={() => setStep('customer')}
+                onRunValidation={runValidation}
+              />
+            </div>
           </>
         )}
-      </div>
+
+        {step === 'results' && report && customer && (
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div className="mb-4 flex items-center justify-between">
+              <div>
+                <h2 className="text-xl font-semibold tracking-tight">
+                  Validation result{report.referenceNumber ? ` · ${report.referenceNumber}` : ''}
+                </h2>
+                <p className="text-gray-500 mt-0.5 text-sm">
+                  {customer.name} ·{' '}
+                  {new Date(report.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                </p>
+              </div>
+              <button
+                onClick={startOver}
+                className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+              >
+                Start over
+              </button>
+            </div>
+            <ValidationResults
+              report={report}
+              customer={customer}
+              files={files}
+              onReset={startOver}
+              onNotify={pushToast}
+            />
+          </div>
+        )}
+      </main>
+
+      <Toast toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

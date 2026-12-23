@@ -1,0 +1,15 @@
+node_modules
+build
+.git
+.gitignore
+# Never bake secrets into the image. .env holds REACT_APP_GEMINI_API_KEY; the
+# production key is supplied at runtime via the GEMINI_API_KEY env var instead.
+.env
+.env.local
+.env.*.local
+npm-debug.log*
+*.log
+.DS_Store
+README.md
+.vscode
+.idea

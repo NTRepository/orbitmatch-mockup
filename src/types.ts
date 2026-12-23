@@ -1,70 +1,90 @@
-export type DocumentType = 'transport' | 'invoice' | 'shipment' | 'country_specific';
+// Core domain types for the interactive document-validation demo.
 
-export type IngestionSource = 'email' | 'api' | 'vendor_portal';
+export type RuleSeverity = 'error' | 'warning';
 
-export interface ShipbillDocument {
+/** A single policy check a customer requires. */
+export interface PolicyRule {
+  id: string;
+  title: string; // short label shown in the UI
+  description: string; // instruction the model evaluates against the documents
+  severity: RuleSeverity; // 'error' can reject the batch; 'warning' is advisory
+}
+
+/** A customer whose policies the uploaded documents are validated against. */
+export interface Customer {
   id: string;
   name: string;
-  type: DocumentType;
-  pdfPath: string; // path to PDF in public/documents/
-  content: MockDocumentContent;
-}
-
-export interface Shipbill {
-  id: string;
-  referenceNumber: string;
-  source: IngestionSource;
-  sourceDetail: string; // e.g. "vendor@example.com" or "REST API /v2/documents"
-  receivedAt: string;
-  documents: ShipbillDocument[];
-}
-
-export interface UploadedDocument {
-  id: string;
-  name: string;
-  type: DocumentType;
-  file?: File;
-  pdfPath?: string;
-  content: MockDocumentContent;
-  shipbillRef?: string;
-}
-
-export interface MockDocumentContent {
-  fields: Record<string, string>;
-}
-
-export interface ValidationIssue {
-  field: string;
-  expected: string;
-  actual: string;
-  severity: 'error' | 'warning';
-  rule: string;
-  relatedDocName?: string; // which document in the shipbill this issue relates to
-  highlight?: { page: number; x: number; y: number; w: number; h: number }; // PDF point coordinates (72 dpi)
-}
-
-export interface ValidationResult {
-  documentId: string;
-  documentName: string;
-  documentType: DocumentType;
-  shipbillRef: string;
-  issues: ValidationIssue[];
-  status: 'pass' | 'fail' | 'warning';
-}
-
-export interface CustomerPolicy {
-  id: string;
-  name: string;
+  industry: string;
+  region: string;
+  blurb: string;
+  requiredDocuments: string[];
   rules: PolicyRule[];
 }
 
-export interface PolicyRule {
+/** A document the user has uploaded (or loaded from a sample set). */
+export interface UploadedFile {
   id: string;
-  description: string;
-  documentType: DocumentType;
-  field: string;
-  condition: 'matches' | 'present' | 'format' | 'cross_reference';
-  expectedValue?: string;
-  referenceDocument?: DocumentType;
-  referenceField?: string;
+  file: File;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  objectUrl: string; // for in-app preview
+}
+
+export type RuleStatus = 'pass' | 'fail' | 'warning';
+
+/** A highlight box in PDF point coordinates (72 dpi), top-left origin. */
+export interface Highlight {
+  page: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** The outcome of evaluating one PolicyRule against the documents. */
+export interface RuleResult {
+  ruleId: string;
+  status: RuleStatus;
+  finding: string; // what the model concluded
+  evidence?: string; // supporting value/quote pulled from the documents
+  locator?: string; // short verbatim text, copied exactly from the document, to highlight
+  relatedDocuments: string[]; // file names this result draws on
+}
+
+export interface ExtractedField {
+  label: string;
+  value: string;
+}
+
+/** The model's read of a single uploaded document. */
+export interface DocumentAnalysis {
+  fileName: string;
+  detectedType: string;
+  summary: string;
+  keyFields: ExtractedField[];
+}
+
+export type OverallStatus = 'approved' | 'rejected';
+
+/** The full validation report returned for a batch. */
+export interface ValidationReport {
+  overallStatus: OverallStatus;
+  summary: string;
+  referenceNumber: string; // primary identifier (invoice no., else B/L or shipment ref)
+  documents: DocumentAnalysis[];
+  ruleResults: RuleResult[];
+  customerId: string;
+  customerName: string;
+  generatedAt: string;
+}
+
+/** A pre-built set of documents the user can load instead of uploading. */
+export interface SampleSet {
+  id: string;
+  label: string;
+  customerId: string;
+  expectedOutcome: OverallStatus;
+  note: string;
+  files: { name: string; url: string }[];
 }
